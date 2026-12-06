@@ -8188,6 +8188,80 @@ Done""",
                 self.assertIs(torch._C._get_graph_exec_group(), group)
         self.assertIsNone(torch._C._get_graph_exec_group())
 
+    def test_checkpoint_releases_inputs_after_recompute(self):
+        # The inputs are only needed to recompute, so a backward that does not
+        # keep the graph frees them once it has recomputed (see Rule 7)
+        def run(retain_graph):
+            alive = []
+
+            class Probe(torch.autograd.Function):
+                @staticmethod
+                def forward(ctx, x):
+                    return x.clone()
+
+                @staticmethod
+                def backward(ctx, grad):
+                    # Runs after the region has been recomputed
+                    gc.collect()
+                    alive.append(input_ref() is not None)
+                    return grad
+
+            def fn(x):
+                return Probe.apply(x.sin()).cos()
+
+            a = torch.randn(3, 3, requires_grad=True)
+            x = a.exp()
+            input_ref = weakref.ref(x)
+            out = checkpoint(fn, x, use_reentrant=False)
+            del x
+            out.sum().backward(retain_graph=retain_graph)
+            return alive
+
+        self.assertEqual(run(retain_graph=False), [False])
+        self.assertEqual(run(retain_graph=True), [True])
+
+    def test_checkpoint_partial_backwards_after_inputs_released(self):
+        # A backward that does not keep the graph releases the inputs; later
+        # backwards over parts it did not reach use its recomputed tensors,
+        # keeping them while they keep the graph (see Rule 7)
+        def fn(x):
+            return x.sin().cos(), x.cos().exp()
+
+        def run(use_checkpoint):
+            counter = [0]
+
+            def counted(x):
+                counter[0] += 1
+                return fn(x)
+
+            x = torch.arange(9.0).view(3, 3).requires_grad_()
+            if use_checkpoint:
+                a, b = checkpoint(counted, x, use_reentrant=False)
+            else:
+                a, b = counted(x)
+            ga = torch.autograd.grad(a.sum(), (x,))
+            gb1 = torch.autograd.grad(b.sum(), (x,), retain_graph=True)
+            gb2 = torch.autograd.grad(b.sum(), (x,))
+            return ga + gb1 + gb2, counter[0]
+
+        expected, _ = run(use_checkpoint=False)
+        actual, recomputes = run(use_checkpoint=True)
+        self.assertEqual(actual, expected)
+        self.assertEqual(recomputes, 2)
+
+        # Backward twice with retain_graph=True first still recomputes twice
+        counter = [0]
+
+        def counted(x):
+            counter[0] += 1
+            return x.sin().cos()
+
+        x = torch.randn(3, 3, requires_grad=True)
+        out = checkpoint(counted, x, use_reentrant=False)
+        out.sum().backward(retain_graph=True)
+        out.sum().backward()
+        self.assertEqual(counter[0], 3)
+
     def test_checkpoint_detects_non_determinism(self):
         def save_3_tensors(x):
             out = x.sin().exp()
@@ -14975,7 +15049,7 @@ class TestAutogradDeviceType(TestCase):
     def test_checkpoint_graph_execution_group(self, device):
         # Backward on an accelerator runs on an autograd device worker thread,
         # so the checkpoint unpack hook only sees the group via ThreadLocalState.
-        def run(use_graph_execution_group):
+        def run(use_graph_execution_group, retain_graph=False):
             counter = [0]
             tids = set()
 
@@ -14998,7 +15072,10 @@ class TestAutogradDeviceType(TestCase):
 
             with ctx:
                 (grad_y,) = torch.autograd.grad(
-                    z, inputs=(y,), grad_outputs=(torch.ones(3, 3, device=device),)
+                    z,
+                    inputs=(y,),
+                    grad_outputs=(torch.ones(3, 3, device=device),),
+                    retain_graph=retain_graph,
                 )
 
                 (grad_x,) = torch.autograd.grad(
@@ -15007,7 +15084,9 @@ class TestAutogradDeviceType(TestCase):
                     grad_outputs=(grad_y,),
                 )
 
-            if use_graph_execution_group:
+            if use_graph_execution_group or not retain_graph:
+                # Without retain_graph, the first backward released the inputs
+                # and the second uses its recomputed tensors (see Rule 7)
                 self.assertEqual(counter[0], 2)
             else:
                 self.assertEqual(counter[0], 3)
@@ -15016,6 +15095,7 @@ class TestAutogradDeviceType(TestCase):
 
         run(use_graph_execution_group=True)
         run(use_graph_execution_group=False)
+        run(use_graph_execution_group=False, retain_graph=True)
 
         # Test the not actually disjoint case (using retain_graph=True since
         # otherwise autograd itself will catch this)

@@ -6,6 +6,7 @@ import contextvars
 import functools
 import itertools
 import platform
+import sys
 import uuid
 import warnings
 import weakref
@@ -944,6 +945,22 @@ def _internal_assert(cond) -> None:
 #    that x and y have already been cleared in the original graph as indicated
 #    by holder=None. We skip over them. We still save x at (4) (since its holder
 #    is still alive.)
+#
+# Rule 7. Release the inputs once no later backward can recompute
+#
+# The inputs are only read to recompute. After the recompute of a backward that
+# does not keep the graph (retain_graph=False), a node that this backward runs
+# frees its holders, so no later backward unpacks them again. A later backward
+# can only reach a holder this backward did not unpack (a partial backward, e.g.
+# torch.autograd.grad over some inputs), and that holder still has the tensor
+# this recompute made. So we release the inputs right after such a recompute and
+# hand that tensor out instead of recomputing again. A later backward that keeps
+# the graph keeps that tensor too, since it can no longer be recomputed (unlike
+# Rule 4, this is what retain_graph=True does to any saved tensor).
+#
+# We do not release in a backward run during the region's own forward (Rule 6):
+# holders saved after it have no recomputed tensor yet. Nor with retain_graph=True,
+# outside backward, or under compiled autograd.
 
 _enable_checkpoint_early_stop: bool | None = None
 
@@ -1013,6 +1030,8 @@ class _CheckpointFrame:
         self.x_metadatas = []
         self.forward_completed = False
         self.ignore_saved_mismatch = False
+        # See Rule 7
+        self.inputs_released = False
 
     def save_inputs(self, *args):
         self.saved_args = [
@@ -1026,6 +1045,35 @@ class _CheckpointFrame:
             arg.unpack() if isinstance(arg, SavedTensor) else arg
             for arg in self.saved_args
         ]
+
+    def maybe_release_inputs(self) -> None:
+        # See Rule 7. Compiled autograd, if active, has been imported.
+        compiled_autograd = sys.modules.get("torch._dynamo.compiled_autograd")
+        if (
+            self.forward_completed
+            and not torch._C._autograd._get_current_graph_task_keep_graph()
+            and not (
+                compiled_autograd is not None
+                and compiled_autograd.in_compiled_autograd_region
+            )
+        ):
+            self.saved_args = []
+            self.inputs_released = True
+
+    def take_recomputed(self, holder: _Holder) -> torch.Tensor:
+        # See Rule 7: a holder that an earlier backward recomputed but did not unpack
+        for gid, handle in holder.handles.items():
+            if handle is not None and handle in self.recomputed[gid]:
+                # Nothing can recompute it again, so keep it for a later backward
+                if not torch._C._autograd._get_current_graph_task_keep_graph():
+                    holder.handles[gid] = None
+                return self.recomputed[gid][handle]
+        raise CheckpointError(
+            "torch.utils.checkpoint: the inputs of this checkpoint were released "
+            "after an earlier backward recomputed it without retain_graph=True, and "
+            "this tensor was not recomputed then. Please open an issue with details "
+            "on your use case."
+        )
 
     def check_recomputed_tensors_match(self, gid) -> None:
         if self.ignore_saved_mismatch:
@@ -1374,6 +1422,9 @@ class _checkpoint_hook(_checkpoint_internal_hook):
                     # generate a temporary id if we trigger unpack outside of a backward call
                     gid = int(uuid.uuid4())
 
+            if not frame.is_recomputed[gid] and frame.inputs_released:
+                return frame.take_recomputed(holder)
+
             if not frame.is_recomputed[gid]:
                 args = frame.get_inputs()
 
@@ -1387,6 +1438,7 @@ class _checkpoint_hook(_checkpoint_internal_hook):
                     pass
                 frame.is_recomputed[gid] = True
                 frame.check_recomputed_tensors_match(gid)
+                frame.maybe_release_inputs()
 
             _internal_assert(gid in holder.handles)
 
